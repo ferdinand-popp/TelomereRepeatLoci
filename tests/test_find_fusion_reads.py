@@ -271,5 +271,94 @@ def test_streaming_flush_bounds_buffer_within_a_single_region(tmp_path, monkeypa
     assert len(pd.read_csv(outfile, sep="\t")) == 20
 
 
+def test_max_reads_for_depth_converts_depth_to_overlapping_read_count():
+    # 160x over an 800bp window with 150bp reads is ~1000 overlapping reads
+    # (~1.3 reads/bp), not 160 and not 160 * 800.
+    assert ffr.max_reads_for_depth(160, 800, 150) == 160 * 949 // 150
+    # Longer reads -> fewer reads needed for the same depth.
+    assert ffr.max_reads_for_depth(1600, 800, 10000) < ffr.max_reads_for_depth(
+        1600, 800, 100
+    )
+
+
+def _write_pileup_inputs(tmp_path, n_reads, n_duplicates=0):
+    """n_reads identical 50bp soft-clipped reads stacked at chr1:1000, the
+    first n_duplicates of them flagged as PCR duplicates, plus one candidate
+    region whose scan window is chr1:599-1400 (801bp)."""
+    bam_path = tmp_path / "reads.bam"
+    header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": 10000}]}
+
+    def _segment(name, pos, flag):
+        seg = pysam.AlignedSegment()
+        seg.query_name = name
+        seg.query_sequence = "G" * 40 + "T" * 10
+        seg.flag = flag
+        seg.reference_id = 0
+        seg.reference_start = pos
+        seg.mapping_quality = 60
+        seg.cigarstring = "40M10S"
+        seg.query_qualities = pysam.qualitystring_to_array("I" * 50)
+        return seg
+
+    with pysam.AlignmentFile(bam_path, "wb", header=header) as bam:
+        for i in range(n_reads):
+            flag = ffr.DUPLICATE_FLAG if i < n_duplicates else 0
+            bam.write(_segment(f"read{i}", 1000, flag))
+    pysam.index(str(bam_path))
+
+    candidates = pd.DataFrame(
+        [{"window": "w1", "chrom": "chr1", "chromStart": 900, "chromEnd": 1100}]
+    )
+    candidate_path = tmp_path / "candidates.tsv"
+    candidates.to_csv(candidate_path, sep="\t", index=False)
+    return candidate_path, bam_path
+
+
+# With 50bp reads over the 801bp window, each 1x of depth allows
+# (801 + 49) // 50 = 17 overlapping reads.
+READS_PER_X_IN_PILEUP_WINDOW = 17
+
+
+def test_pathological_pileup_region_is_dropped_without_partial_rows(
+    tmp_path, capsys
+):
+    """A collapsed-repeat/mapping-artifact locus can pile up far more reads
+    than any real insertion site would. Once a region's non-duplicate read
+    count implies more than max_depth (given the reads' own
+    length), the scan must abort and emit nothing for that region -- not a
+    partial row set -- instead of paying full per-read cigar-decode cost on
+    reads that would just get dropped downstream anyway by
+    filter_by_site_confidence's own pileup filter."""
+    candidate_path, bam_path = _write_pileup_inputs(tmp_path, n_reads=30)
+    # 1x cap -> 17 reads allowed; 30 exceeds it.
+    result = find_fusion_reads(str(candidate_path), str(bam_path), max_depth=1)
+
+    assert result.empty, "pathological region must contribute zero rows"
+    err = capsys.readouterr().err
+    assert "collapsed-repeat" in err
+    assert f"exceeded {READS_PER_X_IN_PILEUP_WINDOW} " in err
+
+
+def test_region_under_depth_cap_is_kept(tmp_path):
+    candidate_path, bam_path = _write_pileup_inputs(tmp_path, n_reads=30)
+    # 2x cap -> 34 reads allowed; 30 stays under it.
+    result = find_fusion_reads(str(candidate_path), str(bam_path), max_depth=2)
+
+    assert len(result) == 30
+
+
+def test_duplicates_do_not_count_toward_depth_cap(tmp_path):
+    """Mirrors assess_site_confidence.count_reads_covering_site, which skips
+    duplicates -- otherwise this cap would be stricter than the downstream
+    filter it's meant to match. Duplicates still produce fusion rows."""
+    candidate_path, bam_path = _write_pileup_inputs(
+        tmp_path, n_reads=30, n_duplicates=20
+    )
+    # 1x cap -> 17 reads allowed; only 10 non-duplicates count.
+    result = find_fusion_reads(str(candidate_path), str(bam_path), max_depth=1)
+
+    assert len(result) == 30
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

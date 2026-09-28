@@ -2,7 +2,9 @@
 
 import argparse
 import re
+import sys
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 import pysam
@@ -28,6 +30,25 @@ WINDOW_EXTENSION = 300
 # or a single high-depth/fused region can still dump its entire row set into
 # `buffer` in one shot before the size check ever fires.
 FLUSH_ROWS = 5000
+# A candidate region whose window exceeds `max_depth` (per-base depth; main.py
+# passes its --max-reads-at-site, the same cap filter_by_site_confidence.py
+# applies later) is treated as a collapsed-repeat/mapping-artifact pileup and
+# abandoned mid-scan. Without it, a pathological pileup gets fully scanned --
+# at native (unfiltered) depth, with a per-read cigar decode -- before any
+# downstream step gets a chance to drop it on the same grounds.
+DUPLICATE_FLAG = 1024
+
+
+def max_reads_for_depth(depth, window_len, read_len):
+    """Number of reads overlapping a `window_len`bp window at `depth`x
+    coverage with `read_len`bp reads.
+
+    A read overlaps the window if it starts anywhere in the window or up to
+    `read_len - 1` bp before it, so the overlapping-read count is
+    depth * (window_len + read_len - 1) / read_len -- not depth itself, and
+    not depth * window_len (a read covers read_len bases, not one).
+    """
+    return depth * (window_len + read_len - 1) // read_len
 
 
 def read_pair_label(read):
@@ -200,17 +221,33 @@ def main():
     parser.add_argument("candidate_region_file")
     parser.add_argument("bamfile")
     parser.add_argument("outfile")
+    parser.add_argument(
+        "--max-reads-at-site",
+        type=int,
+        required=True,
+        help=(
+            "Per-base read depth above which a candidate region is abandoned "
+            "as a collapsed-repeat/mapping-artifact pileup, emitting no rows. "
+            "Passed in by main.py, which owns the default (shared with "
+            "filter_by_site_confidence.py)."
+        ),
+    )
     args = parser.parse_args()
 
-    write_fusion_reads_streaming(args.candidate_region_file, args.bamfile, args.outfile)
+    write_fusion_reads_streaming(
+        args.candidate_region_file,
+        args.bamfile,
+        args.outfile,
+        max_depth=args.max_reads_at_site,
+    )
 
 
-def _fusion_rows_for_region(bam, region, primary_bam):
+def _fusion_rows_for_region(bam, region, primary_bam, max_depth):
     """Yield soft-clip and supplementary-alignment fusion-read rows for one
     candidate region.
 
-    Soft-clip rows are self-contained and yielded immediately while scanning
-    the region's window (a read can also be a supplementary alignment at the
+    Soft-clip rows are self-contained and collected while scanning the
+    region's window (a read can also be a supplementary alignment at the
     same time, e.g. one with its own soft clip -- both rows get produced from
     this same single pass). Supplementary (hard-clip) rows additionally need
     their SA-tag primary read's full sequence, which requires a second,
@@ -229,6 +266,12 @@ def _fusion_rows_for_region(bam, region, primary_bam):
     supplementary read and could truncate the rest of the region's scan
     (observed dropping a region's yield from ~9500 candidate rows to 9 at a
     high-depth, supplementary-alignment-rich locus).
+
+    Soft-clip rows are buffered locally (`soft_clip_rows`) rather than
+    yielded as they're found, so that if the region turns out to be a
+    pathological pileup (deeper than `max_depth`) it can be dropped
+    as a whole -- no partial row set for a region that's collapsed-repeat
+    noise anyway.
     """
     window = region.get("window", "")
     chrom = region.get("chrom", "")
@@ -240,13 +283,42 @@ def _fusion_rows_for_region(bam, region, primary_bam):
 
     window_start0 = max(0, chrom_start - WINDOW_EXTENSION - 1)
     window_end0 = chrom_end + WINDOW_EXTENSION
+    window_len = window_end0 - window_start0
+    # Derived from the first counted read's length (see max_reads_for_depth);
+    # infer_read_length() includes hard clips, so supplementary reads report
+    # their full original read length too.
+    max_region_reads = None
 
     pending_by_locus = {}
     supp_meta_list = []
+    soft_clip_rows = []
+    read_count = 0
 
     for read in bam.fetch(chrom, window_start0, window_end0):
         if read.is_unmapped:
             continue
+
+        # Duplicates are skipped for the count only, matching
+        # assess_site_confidence.count_reads_covering_site. max_depth=None
+        # disables the cap.
+        if max_depth is not None and not read.flag & DUPLICATE_FLAG:
+            if max_region_reads is None:
+                read_len = read.infer_read_length() or read.query_length
+                if read_len:
+                    max_region_reads = max_reads_for_depth(
+                        max_depth, window_len, read_len
+                    )
+            read_count += 1
+            if max_region_reads is not None and read_count > max_region_reads:
+                print(
+                    f"find_fusion_reads: region {window} ({chrom}:{window_start0}-"
+                    f"{window_end0}) exceeded {max_region_reads} non-duplicate "
+                    f"reads (~{max_depth}x depth at {read_len}bp reads) -- "
+                    "treating as a collapsed-repeat/mapping-artifact pileup and "
+                    "dropping it without emitting fusion rows",
+                    file=sys.stderr,
+                )
+                return
 
         cigar = read.cigarstring or ""
         start0 = read.reference_start
@@ -277,7 +349,7 @@ def _fusion_rows_for_region(bam, region, primary_bam):
                 "expected_pos_fusion": expected_pos_fusion(cigar),
             }
             if not _row_has_bad_encoding(row):
-                yield row
+                soft_clip_rows.append(row)
 
         # supplementary alignment (hard-clipped candidate) -- deferred until
         # the primary sequence has been resolved below.
@@ -314,6 +386,9 @@ def _fusion_rows_for_region(bam, region, primary_bam):
             if locus is not None:
                 pending_by_locus.setdefault(locus, set()).add(key)
 
+    for row in soft_clip_rows:
+        yield row
+
     resolved = _resolve_primary_sequences(primary_bam, pending_by_locus)
 
     for meta in supp_meta_list:
@@ -343,7 +418,11 @@ def _fusion_rows_for_region(bam, region, primary_bam):
             yield row
 
 
-def find_fusion_reads(candidate_region_file: str, bamfile: str) -> pd.DataFrame:
+def find_fusion_reads(
+    candidate_region_file: str,
+    bamfile: str,
+    max_depth: Optional[int] = None,
+) -> pd.DataFrame:
     """Return every fusion-read row as one in-memory DataFrame.
 
     Kept for callers that want the full result set directly (e.g. tests);
@@ -359,7 +438,9 @@ def find_fusion_reads(candidate_region_file: str, bamfile: str) -> pd.DataFrame:
     out_rows = []
     try:
         for region in candidate_regions:
-            out_rows.extend(_fusion_rows_for_region(bam, region, primary_bam))
+            out_rows.extend(
+                _fusion_rows_for_region(bam, region, primary_bam, max_depth)
+            )
     finally:
         bam.close()
         primary_bam.close()
@@ -387,6 +468,7 @@ def write_fusion_reads_streaming(
     bamfile: str,
     outfile: str,
     flush_rows: int = FLUSH_ROWS,
+    max_depth: Optional[int] = None,
 ) -> None:
     """Write fusion-read rows straight to outfile in bounded-size batches
     instead of buffering the whole candidate-region file's worth of reads
@@ -405,7 +487,7 @@ def write_fusion_reads_streaming(
     wrote_header = False
     try:
         for region in candidate_regions:
-            for row in _fusion_rows_for_region(bam, region, primary_bam):
+            for row in _fusion_rows_for_region(bam, region, primary_bam, max_depth):
                 buffer.append(row)
                 if len(buffer) >= flush_rows:
                     wrote_header = _flush_rows(buffer, outfile, wrote_header)

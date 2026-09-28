@@ -122,12 +122,14 @@ def parse_args():
         type=int,
         default=1600,
         help=(
-            "Maximum all_reads_at_site or control_all_reads_at_site allowed "
-            "before a region is dropped as a collapsed-repeat/mapping-"
-            "artifact pileup, used by the site-confidence filtering step. "
-            "visualize_telomere_insertions.py silently skips plotting once "
-            "either side's read count in the region reaches 3000, so "
-            "candidates this deep would never render anyway. Default: 1600."
+            "Maximum per-base read depth allowed before a region is dropped "
+            "as a collapsed-repeat/mapping-artifact pileup. Used by "
+            "find_fusion_reads.py (to stop scanning such a region early) and "
+            "by the site-confidence filtering step (against all_reads_at_site "
+            "/ control_all_reads_at_site). visualize_telomere_insertions.py "
+            "silently skips plotting once either side's read count in the "
+            "region reaches 3000, so candidates this deep would never render "
+            "anyway. Default: %(default)s."
         ),
     )
     parser.add_argument("--samtoolsbin", default="samtools")
@@ -444,6 +446,8 @@ def process_sample(args, scripts_dir):
                 str(candidates),
                 str(bam),
                 str(out_path),
+                "--max-reads-at-site",
+                str(args.max_reads_at_site),
             ]
         )
 
